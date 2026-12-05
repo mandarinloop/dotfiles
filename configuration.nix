@@ -23,7 +23,10 @@
 
   # Use latest kernel.
   boot.kernelPackages = pkgs.linuxPackages;
-  boot.kernelParams = [ "nvidia.NVreg_EnableGpuFirmware=0" "nvidia.NVreg_UseDPY=0" "nvidia.NVreg_RestrictProfilingToAdminUsers=0"];
+  # The open NVIDIA module always uses GSP firmware, so
+  # NVreg_EnableGpuFirmware=0 is meaningless here, and NVreg_UseDPY is not a
+  # real module parameter (the kernel logs "unknown parameter ... ignored").
+  boot.kernelParams = [ "nvidia.NVreg_RestrictProfilingToAdminUsers=0" ];
 
   networking.hostName = "nixos"; # Define your hostname.
   # networking.wireless.enable = true;  # Enables wireless support via wpa_supplicant.
@@ -62,6 +65,20 @@
   services.displayManager.sddm.wayland.enable = true;
   services.desktopManager.plasma6.enable = true;
 
+  # Only offer the Plasma Wayland session. The machine runs the GPU in
+  # discrete mode, so KWin on Wayland is the only setup we support; hiding the
+  # X11 session prevents accidentally logging into it. We keep
+  # services.xserver.enable above because Xwayland and the xkb config use it.
+  # plasma-workspace.sessions normally ships both share/xsessions/plasmax11
+  # and share/wayland-sessions/plasma, so expose only the Wayland one.
+  services.displayManager.sessionPackages = pkgs.lib.mkForce [
+    (pkgs.runCommand "plasma-wayland-only" { } ''
+      mkdir -p $out/share/wayland-sessions
+      ln -s ${pkgs.kdePackages.plasma-workspace.sessions}/share/wayland-sessions/plasma.desktop \
+        $out/share/wayland-sessions/plasma.desktop
+    '' // { providedSessions = [ "plasma" ]; })
+  ];
+
   # Configure keymap in X11
   services.xserver.xkb = {
     layout = "us";
@@ -71,10 +88,12 @@
   # Load nvidia driver
   services.xserver.videoDrivers = [ "nvidia" ];
 
-  # Fix washed-out HDR colors on Nvidia - bypass KWin atomic modesetting
-  environment.sessionVariables = {
-    KWIN_DRM_NO_AMS = "1";
-  };
+  # GPU mode: the firmware/BIOS "Graphics Device" setting is set to
+  # "Discrete Graphics", which routes every display (the internal panel and
+  # the Arzopa) through the NVIDIA RTX 3070 and disables the AMD 680M. KWin
+  # therefore only ever sees a single GPU: no cross-GPU frame copy, and no
+  # KWIN_DRM_DEVICES / PRIME override is needed. (Forcing NVIDIA as primary
+  # while still in hybrid mode caused a KWin login loop / black greeter.)
 
   hardware = {
   	# Enable graphics driver system
@@ -87,24 +106,18 @@
 	    # Modesetting is required
             modesetting.enable = true;
 
-	    # Power management options
-	    powerManagement.enable = false;
+	    # Power management: save/restore dGPU VRAM across suspend/resume so the
+	    # external display on the 3070 comes back reliably.
+	    powerManagement.enable = true;
 	    powerManagement.finegrained = false;
 
 	    open = true; # open-source kernel module (recommended for RTX 3060)
             nvidiaSettings = true;
 	    package = config.boot.kernelPackages.nvidiaPackages.stable;
 
-            # PRIME config
-            prime = {
-            	offload = {
-			enable = true;
-			enableOffloadCmd = true; # creates a shortcut script
-	    	};
-
-	    	nvidiaBusId = "PCI:1:0:0";
-	    	amdgpuBusId = "PCI:52:0:0";
-           };
+            # No PRIME: in discrete mode the NVIDIA GPU drives every display,
+            # so there is no iGPU to offload from. Do not re-enable
+            # prime.offload here.
 	};
 
   };
@@ -128,14 +141,19 @@
     #media-session.enable = true;
   };
 
-  # Prevent WirePlumber 0.5 from restoring a mute on game audio streams (Dota 2, etc.)
+  # Prevent WirePlumber 0.5 from restoring a stale mute on game audio streams
+  # (Dota 2, etc.) when a game recreates its stream after an alt-tab.
   # WirePlumber >= 0.5 ignores Lua configs (main.lua.d), so use the new SPA-JSON
-  # "stream.rules" section instead (see wireplumber's state-stream.lua).
+  # "stream.rules" section instead (see wireplumber's node/state-stream.lua).
+  # Matches both the media role and the app names Dota 2 exposes (native "dota2"
+  # and the SDL fallback), since the restore key depends on which props exist.
   services.pipewire.wireplumber.extraConfig."51-no-mute-game" = {
     "stream.rules" = [
       {
         matches = [
           { "media.role" = "Game"; }
+          { "application.name" = "dota2"; }
+          { "application.name" = "SDL Application"; }
         ];
         actions = {
           "update-props" = {
